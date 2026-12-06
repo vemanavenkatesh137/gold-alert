@@ -1,26 +1,54 @@
-"""Daily 24K gold rate alert for Andhra Pradesh -> WhatsApp (via CallMeBot).
 
-Config (environment variables / GitHub Secrets):
-  CALLMEBOT_PHONE   your number with country code, e.g. 919876543210
-  CALLMEBOT_APIKEY  key you receive from CallMeBot
-  CITY              optional, default "kakinada" (also: vijayawada, visakhapatnam, tirupati...)
-  ALERT_THRESHOLD   optional, rupees per 10 g change to flag as big move (default 500)
-  TARGET_PRICE      optional, alert when 24K per 10 g <= this price
-  DRY_RUN=1         print the message instead of sending
 """
-import json, os, re, statistics, sys, urllib.parse
+Daily 24K Gold Price Alert - Telegram Edition
+
+Environment variables:
+    TELEGRAM_BOT_TOKEN
+    TELEGRAM_CHAT_ID
+    CITY              Default: kakinada
+    ALERT_THRESHOLD   Default: 500 INR per 10g
+    TARGET_PRICE      Default: 0 (disabled)
+    DRY_RUN           Default: 0
+"""
+
+import json
+import logging
+import os
+import re
+import statistics
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+
+# Configuration
+IST = timezone(timedelta(hours=5, minutes=30))
 
 CITY = os.getenv("CITY", "kakinada").lower()
 THRESHOLD = float(os.getenv("ALERT_THRESHOLD", "500"))
 TARGET = float(os.getenv("TARGET_PRICE", "0") or 0)
-STATE_FILE = Path(__file__).with_name("last_price.json")
-HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36"}
+DRY_RUN = os.getenv("DRY_RUN", "0") == "1"
 
-# Add or remove sources freely. Each returns page text; parsing is shared.
+STATE_FILE = Path(__file__).with_name("last_price.json")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) "
+        "AppleWebKit/537.36 Chrome/124 Safari/537.36"
+    )
+}
+
 SOURCES = {
     "BankBazaar": "https://www.bankbazaar.com/gold-rate-{city}.html",
     "GoodReturns": "https://www.goodreturns.in/gold-rates/{city}.html",
@@ -28,99 +56,312 @@ SOURCES = {
 }
 
 NUM = r"([\d,]+(?:\.\d+)?)"
-# Regexes tried in order; each captures the 24K price PER GRAM.
+
 PATTERNS = [
-    # Table layout: "24 Carat Gold Rate ... 1 gram ₹ 13,094 ₹ 13,167"
-    re.compile(r"24\s*(?:carat|karat|k)\b.{0,400}?\b1\s*(?:gram|gm|g)\b\s*₹?\s*" + NUM, re.I | re.S),
-    # Sentence layout: "₹14,253 per gram for 24 karat"
-    re.compile(r"₹\s*" + NUM + r"\s*per\s*gram\s*for\s*24\s*(?:carat|karat|k)", re.I),
+    re.compile(
+        r"24\s*(?:carat|karat|k)\b.{0,400}?"
+        r"\b1\s*(?:gram|gm|g)\b\s*₹?\s*" + NUM,
+        re.I | re.S
+    ),
+    re.compile(
+        r"₹\s*" + NUM +
+        r"\s*per\s*gram\s*for\s*24\s*(?:carat|karat|k)",
+        re.I
+    ),
 ]
 
 
-def to_text(html: str) -> str:
+# HTTP session with retries
+def create_session():
+    session = requests.Session()
+
+    retry = Retry(
+        total=3,
+        backoff_factor=1,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET", "POST"]
+    )
+
+    adapter = HTTPAdapter(max_retries=retry)
+
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update(HEADERS)
+
+    return session
+
+
+SESSION = create_session()
+
+
+# Remove HTML tags
+def to_text(html):
     html = re.sub(r"(?is)<(script|style).*?</\1>", " ", html)
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
 
 
-def parse_per_gram(text: str):
-    for pat in PATTERNS:
-        m = pat.search(text)
-        if m:
-            val = float(m.group(1).replace(",", ""))
-            if 5_000 <= val <= 50_000:  # sanity range for 24K INR/gram
-                return val
+# Extract 24K price per gram
+def parse_per_gram(text):
+    for pattern in PATTERNS:
+        match = pattern.search(text)
+
+        if match:
+            value = float(match.group(1).replace(",", ""))
+
+            if 5000 <= value <= 50000:
+                return value
+
     return None
 
 
+# Fetch gold prices
 def fetch_price():
     found = {}
+
     for name, url in SOURCES.items():
+
         try:
-            r = requests.get(url.format(city=CITY), headers=HEADERS, timeout=20)
-            r.raise_for_status()
-            per_g = parse_per_gram(to_text(r.text))
-            if per_g:
-                found[name] = per_g * 10
+            response = SESSION.get(
+                url.format(city=CITY),
+                timeout=(10, 25)
+            )
+
+            response.raise_for_status()
+
+            per_gram = parse_per_gram(to_text(response.text))
+
+            if per_gram:
+                found[name] = round(per_gram * 10)
+
+                logger.info(
+                    "%s: ₹%s per 10g",
+                    name,
+                    f"{found[name]:,}"
+                )
             else:
-                print(f"[warn] {name}: could not parse price", file=sys.stderr)
-        except Exception as e:
-            print(f"[warn] {name}: {e}", file=sys.stderr)
+                logger.warning(
+                    "%s: Unable to parse gold price",
+                    name
+                )
+
+        except requests.RequestException as error:
+            logger.error("%s request failed: %s", name, error)
+
     if not found:
         return None, {}
-    return round(statistics.median(found.values())), found
+
+    median_price = round(statistics.median(found.values()))
+
+    return median_price, found
 
 
+# Load previous price
 def load_last():
     try:
-        return json.loads(STATE_FILE.read_text())
-    except Exception:
+        return json.loads(
+            STATE_FILE.read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
         return {}
 
 
+# Build notification
 def build_message(price, sources, last):
-    ist = datetime.now(timezone(timedelta(hours=5, minutes=30)))
-    lines = [f"🪙 *24K Gold - {CITY.title()}*", ist.strftime("%d %b %Y"),
-             f"₹{price:,.0f} per 10 g  (₹{price/10:,.0f}/g)"]
-    prev = last.get("price")
-    if prev:
-        diff = price - prev
-        arrow = "🔺" if diff > 0 else "🔻" if diff < 0 else "➖"
-        lines.append(f"{arrow} {diff:+,.0f} vs yesterday ({diff/prev*100:+.2f}%)")
-        if abs(diff) >= THRESHOLD:
-            lines.append(f"⚠️ Big move (≥ ₹{THRESHOLD:,.0f})")
-    if TARGET and price <= TARGET:
-        lines.append(f"🎯 At or below your target of ₹{TARGET:,.0f}!")
-    if len(sources) > 1 and (max(sources.values()) - min(sources.values())) > 1500:
-        lines.append("ℹ️ Sources differ noticeably; confirm with your jeweller.")
-    lines.append("Excludes GST (3%) and making charges.")
+
+    now = datetime.now(IST)
+
+    lines = [
+        f"🪙 24K GOLD ALERT - {CITY.title()}",
+        now.strftime("%d %b %Y %I:%M %p IST"),
+        "",
+        f"Current price: ₹{price:,.0f} per 10g",
+        f"Per gram: ₹{price / 10:,.0f}",
+    ]
+
+    previous_price = last.get("price")
+
+    if previous_price:
+        previous_price = float(previous_price)
+
+        difference = price - previous_price
+
+        percentage = (
+            difference / previous_price * 100
+        )
+
+        arrow = (
+            "🔺" if difference > 0
+            else "🔻" if difference < 0
+            else "➖"
+        )
+
+        lines.extend([
+            "",
+            f"{arrow} Change: ₹{difference:+,.0f}",
+            f"Percentage: {percentage:+.2f}%"
+        ])
+
+        if abs(difference) >= THRESHOLD:
+            lines.append(
+                f"⚠️ Significant movement: ₹{THRESHOLD:,.0f}"
+            )
+
+    if TARGET > 0 and price <= TARGET:
+        lines.extend([
+            "",
+            f"🎯 Target reached!",
+            f"Your target: ₹{TARGET:,.0f}"
+        ])
+
+    if len(sources) > 1:
+        difference = max(sources.values()) - min(sources.values())
+
+        if difference > 1500:
+            lines.extend([
+                "",
+                "⚠️ Price sources differ significantly.",
+                "Please verify the actual rate."
+            ])
+
+    lines.extend([
+        "",
+        "SOURCE PRICES:"
+    ])
+
+    for name, source_price in sources.items():
+        lines.append(
+            f"• {name}: ₹{source_price:,.0f}"
+        )
+
+    lines.extend([
+        "",
+        "Note: Indicative prices. GST and making charges may apply."
+    ])
+
     return "\n".join(lines)
 
 
-def send_whatsapp(msg):
-    phone, key = os.getenv("CALLMEBOT_PHONE"), os.getenv("CALLMEBOT_APIKEY")
-    if not (phone and key):
-        sys.exit("Set CALLMEBOT_PHONE and CALLMEBOT_APIKEY")
-    url = ("https://api.callmebot.com/whatsapp.php?phone=" + urllib.parse.quote(phone)
-           + "&text=" + urllib.parse.quote(msg) + "&apikey=" + urllib.parse.quote(key))
-    r = requests.get(url, timeout=30)
-    r.raise_for_status()
+# Send Telegram notification
+def send_telegram(message):
+
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+
+    if not bot_token or not chat_id:
+        raise RuntimeError(
+            "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID"
+        )
+
+    url = (
+        f"https://api.telegram.org/bot"
+        f"{bot_token}/sendMessage"
+    )
+
+    payload = {
+        "chat_id": chat_id,
+        "text": message
+    }
+
+    response = SESSION.post(
+        url,
+        json=payload,
+        timeout=(10, 25)
+    )
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(
+            f"Telegram error: {result.get('description')}"
+        )
+
+    logger.info("Telegram notification sent successfully")
 
 
+# Save previous price
+def save_last(price):
+
+    today = datetime.now(IST).date().isoformat()
+
+    data = {
+        "date": today,
+        "price": price
+    }
+
+    STATE_FILE.write_text(
+        json.dumps(data, indent=4),
+        encoding="utf-8"
+    )
+
+    logger.info("Price history updated")
+
+
+# Main application
 def main():
+
+    logger.info("Starting Gold Alert")
+    logger.info("City: %s", CITY)
+
+    last = load_last()
+
     price, sources = fetch_price()
+
     if price is None:
-        msg = f"⚠️ Gold alert: could not fetch the {CITY.title()} rate today. Sources may have changed."
-    else:
-        last = load_last()
-        msg = build_message(price, sources, last)
-        today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
-        # Save today's price only once per day, so re-runs still compare to yesterday
-        if last.get("date") != today:
-            STATE_FILE.write_text(json.dumps({"date": today, "price": price}))
-    print(msg)
-    if os.getenv("DRY_RUN") != "1":
-        send_whatsapp(msg)
+
+        message = (
+            f"⚠️ GOLD ALERT - {CITY.title()}\n\n"
+            "Unable to fetch gold prices from any source.\n"
+            "Please check the source websites."
+        )
+
+        print(message)
+
+        if not DRY_RUN:
+            send_telegram(message)
+
+        return
+
+    message = build_message(price, sources, last)
+
+    print(message)
+
+    if DRY_RUN:
+        logger.info("Dry run enabled. Notification not sent.")
+        return
+
+    # Send first. Update history only after successful delivery.
+    send_telegram(message)
+
+    today = datetime.now(IST).date().isoformat()
+
+    # Preserve the first successful price saved each day.
+    if last.get("date") != today:
+        save_last(price)
+
+    logger.info("Gold Alert completed successfully")
 
 
 if __name__ == "__main__":
-    main()
+
+    try:
+        main()
+
+    except Exception as error:
+
+        logger.exception("Gold Alert failed")
+
+        if (
+            not DRY_RUN
+            and os.getenv("TELEGRAM_BOT_TOKEN")
+            and os.getenv("TELEGRAM_CHAT_ID")
+        ):
+            try:
+                send_telegram(
+                    f"❌ Gold Alert failed:\n{type(error).__name__}: {error}"
+                )
+            except Exception:
+                logger.exception("Failure notification could not be sent")
+
+        sys.exit(1)
