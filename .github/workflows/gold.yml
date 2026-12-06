@@ -1,0 +1,29 @@
+name: Daily gold alert
+on:
+  schedule:
+    - cron: "30 3 * * *"   # 03:30 UTC = 09:00 AM IST
+  workflow_dispatch:        # lets you run it manually to test
+permissions:
+  contents: write
+jobs:
+  alert:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python gold_alert.py
+        env:
+          CALLMEBOT_PHONE: ${{ secrets.CALLMEBOT_PHONE }}
+          CALLMEBOT_APIKEY: ${{ secrets.CALLMEBOT_APIKEY }}
+          CITY: kakinada
+          ALERT_THRESHOLD: "500"
+          # TARGET_PRICE: "125000"
+      - name: Save yesterday's price
+        run: |
+          git config user.name "gold-bot"
+          git config user.email "gold-bot@users.noreply.github.com"
+          git add last_price.json || true
+          git diff --cached --quiet || (git commit -m "Update last price" && git push)
